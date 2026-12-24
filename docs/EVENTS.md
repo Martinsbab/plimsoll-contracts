@@ -594,3 +594,11 @@ UPDATE_SNAPSHOTS=1 cargo test -p plimsoll-event-snapshots
 The snapshot records field **types and values that are not caller-specific**
 (numbers, symbols, the tier topic), not addresses or hashes, because those are
 random in the test host and are not part of the schema.
+
+
+## reporter_score_updated (reporter-registry, issue #324)
+
+Top-level topic `reporter_score_updated`, topic field `reporter`. Data map:
+`score: u32`, `accuracy_bps: u32`, `frequency_bps: u32`,
+`accepted_reports: u32`, `rejected_reports: u32`. Published after
+`record_report_outcome` recalculates a reporter's automated score.
