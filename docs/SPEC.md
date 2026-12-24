@@ -1101,3 +1101,59 @@ errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
 - On-chain dispute of supply figures. Watchers recompute off-chain; disputes
   are tracked as an open issue.
 - Zero-knowledge proof of individual holder inclusion.
+
+
+## Automated reporter scoring (issue #324)
+
+`reporter-registry` keeps an automated score per reporter, refreshed whenever
+the trusted `coverage-ledger` calls `record_report_outcome(ledger, reporter,
+accepted)` after `post_reserve` (`accepted = true`) or `retract_reserve`
+(`accepted = false`). The score is a number from `0` to `SCORE_MAX = 10_000`
+basis points; higher is better.
+
+**Storage**
+
+| Key | Storage | Value |
+| --- | --- | --- |
+| `ReporterStats(Address)` | persistent, TTL extended on write and read | `ReporterStats` |
+
+`ReporterStats` has fields `accepted_reports: u32`, `rejected_reports: u32`,
+`recent_reports: u32`, `window_started_ledger: u32`,
+`last_report_ledger: u32` and `score: u32`.
+
+**Functions**
+
+| Function | Auth | Returns | Errors | Event |
+| --- | --- | --- | --- | --- |
+| `record_report_outcome(ledger, reporter, accepted)` | trusted ledger | `()` | `UntrustedLedger`, `ReporterNotFound` | `reputation_changed {reporter} old_score, new_score`, `reporter_score_updated {reporter} score, accuracy_bps, frequency_bps, accepted_reports, rejected_reports` |
+| `reporter_score(reporter)` | — | `u32` (`0` when no outcome exists) | — | — |
+| `get_reporter_stats(reporter)` | — | `Option<ReporterStats>` | — | — |
+
+Formula:
+
+- `accuracy_bps = accepted_reports * 10_000 / (accepted_reports + rejected_reports)`
+  (or `10_000` before any outcome).
+- `frequency_bps = min(recent_reports, SCORE_FREQUENCY_CAP) * 10_000 / SCORE_FREQUENCY_CAP`
+  with `SCORE_FREQUENCY_CAP = 100`.
+- `score = (accuracy_bps * 6_000 + frequency_bps * 4_000) / 10_000`.
+
+`recent_reports` counts accepted reports in the trailing
+`SCORE_FREQUENCY_WINDOW_LEDGERS = 17_280` ledgers. When an outcome arrives
+after the window ends, the window restarts and `recent_reports` resets to `0`,
+so frequency decays rather than accumulating forever. The legacy `+1`/`-1`
+counter in `get_reporter_score` continues to be updated for compatibility.
+
+## Batch reporter approval (issue #312)
+
+`batch_approve_reporters(reporters: Vec<Address>)` lets the admin approve many
+`PendingReporter` entries in one transaction. It is admin-gated and
+all-or-nothing: every address must have a pending registration that has not
+expired before any is activated. Duplicate addresses are approved once.
+Success moves each entry to `Reporter(Address)` with its role and name,
+appends it to `Reporters`, removes the pending entry and publishes one
+`reporter_registration_confirmed` event per approved reporter. The call
+returns the number of activated reporters.
+
+Errors: `EmptyBatch` for an empty list, `PendingRegistrationNotFound` when an
+address has no pending registration, and `RegistrationExpired` when a pending
+registration is past `expires_at_ledger`.

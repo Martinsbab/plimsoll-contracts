@@ -1565,3 +1565,145 @@ fn reporter_count_ignores_an_index_entry_with_no_registration() {
 
     assert_eq!(client.reporter_count(), 0);
 }
+
+
+// ---- issue #324: automated reporter scoring ---------------------------------
+
+#[test]
+fn automated_score_combines_accuracy_and_frequency() {
+    let (env, _admin, client) = setup();
+    let reporter = registered(&env, &client);
+    let ledger = Address::generate(&env);
+    client.set_ledger(&ledger);
+
+    // One accepted report: accuracy 100% (6000 points), frequency 1/100 (40).
+    client.record_report_outcome(&ledger, &reporter, &true);
+    let stats = client.get_reporter_stats(&reporter).unwrap();
+    assert_eq!(stats.accepted_reports, 1);
+    assert_eq!(stats.rejected_reports, 0);
+    assert_eq!(stats.recent_reports, 1);
+    assert_eq!(stats.score, 6_040);
+    assert_eq!(client.reporter_score(&reporter), 6_040);
+
+    // One retraction: accuracy 50% (3000 points), frequency still 40.
+    client.record_report_outcome(&ledger, &reporter, &false);
+    let stats = client.get_reporter_stats(&reporter).unwrap();
+    assert_eq!(stats.accepted_reports, 1);
+    assert_eq!(stats.rejected_reports, 1);
+    assert_eq!(stats.score, 3_040);
+    // The legacy counter still moves +1 then -1.
+    assert_eq!(client.get_reporter_score(&reporter), 0);
+}
+
+#[test]
+fn automated_score_resets_frequency_in_a_new_window() {
+    let (env, _admin, client) = setup();
+    let reporter = registered(&env, &client);
+    let ledger = Address::generate(&env);
+    client.set_ledger(&ledger);
+    env.ledger().set_sequence_number(1);
+    client.record_report_outcome(&ledger, &reporter, &true);
+    assert_eq!(client.get_reporter_stats(&reporter).unwrap().recent_reports, 1);
+
+    // Jump past the trailing window; the next outcome starts a new window.
+    env.ledger()
+        .set_sequence_number(1 + SCORE_FREQUENCY_WINDOW_LEDGERS + 1);
+    client.record_report_outcome(&ledger, &reporter, &true);
+    let stats = client.get_reporter_stats(&reporter).unwrap();
+    assert_eq!(stats.recent_reports, 1);
+    assert_eq!(stats.accepted_reports, 2);
+    // Accuracy stays 100%; frequency is 1/100 again, not 2/100.
+    assert_eq!(stats.score, 6_040);
+}
+
+#[test]
+fn automated_score_is_zero_before_any_outcome() {
+    let (env, _admin, client) = setup();
+    let reporter = registered(&env, &client);
+    assert_eq!(client.reporter_score(&reporter), 0);
+    assert_eq!(client.get_reporter_stats(&reporter), None);
+}
+
+#[test]
+fn record_report_outcome_rejects_an_untrusted_ledger() {
+    let (env, _admin, client) = setup();
+    let reporter = registered(&env, &client);
+    let trusted = Address::generate(&env);
+    let other = Address::generate(&env);
+    client.set_ledger(&trusted);
+    let res = client.try_record_report_outcome(&other, &reporter, &true);
+    assert_eq!(res, Err(Ok(RegistryError::UntrustedLedger.into())));
+}
+
+// ---- issue #312: batch reporter approval ------------------------------------
+
+#[test]
+fn batch_approve_reporters_activates_every_pending_entry() {
+    let (env, _admin, client) = setup();
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    client.register_reporter(&first, &Role::Auditor, &String::from_str(&env, "one"), &50);
+    client.register_reporter(&second, &Role::Transcriber, &String::from_str(&env, "two"), &50);
+
+    let approved = client.batch_approve_reporters(&Vec::from_array(
+        &env,
+        [first.clone(), second.clone()],
+    ));
+    assert_eq!(approved, 2);
+    assert_eq!(client.get_pending_reporter(&first), None);
+    assert_eq!(client.get_pending_reporter(&second), None);
+    assert_eq!(client.role_of(&first), Some(Role::Auditor));
+    assert_eq!(client.role_of(&second), Some(Role::Transcriber));
+    assert_eq!(client.reporter_count(), 2);
+}
+
+#[test]
+fn batch_approve_reporters_rejects_empty_and_missing_entries() {
+    let (env, _admin, client) = setup();
+    let empty: Vec<Address> = Vec::new(&env);
+    assert_eq!(
+        client.try_batch_approve_reporters(&empty),
+        Err(Ok(RegistryError::EmptyBatch.into()))
+    );
+
+    let missing = Address::generate(&env);
+    let res = client.try_batch_approve_reporters(&Vec::from_array(&env, [missing]));
+    assert_eq!(
+        res,
+        Err(Ok(RegistryError::PendingRegistrationNotFound.into()))
+    );
+}
+
+#[test]
+fn batch_approve_reporters_is_all_or_nothing_when_one_entry_expired() {
+    let (env, _admin, client) = setup();
+    let live = Address::generate(&env);
+    let expired = Address::generate(&env);
+    client.register_reporter(&live, &Role::Auditor, &String::from_str(&env, "live"), &50);
+    client.register_reporter(
+        &expired,
+        &Role::Transcriber,
+        &String::from_str(&env, "late"),
+        &5,
+    );
+    env.ledger().set_sequence_number(10);
+
+    let res = client.try_batch_approve_reporters(&Vec::from_array(
+        &env,
+        [live.clone(), expired.clone()],
+    ));
+    assert_eq!(res, Err(Ok(RegistryError::RegistrationExpired.into())));
+    // Validation runs before writes, so the valid reporter was not activated.
+    assert_eq!(client.role_of(&live), None);
+    assert!(client.get_pending_reporter(&live).is_some());
+}
+
+#[test]
+fn batch_approve_reporters_requires_admin_auth() {
+    let (env, _admin, client) = setup();
+    let reporter = Address::generate(&env);
+    client.register_reporter(&reporter, &Role::Auditor, &String::from_str(&env, "auth"), &50);
+    env.set_auths(&[]);
+    let res = client.try_batch_approve_reporters(&Vec::from_array(&env, [reporter]));
+    assert!(res.is_err());
+}

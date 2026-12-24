@@ -54,6 +54,18 @@ pub const DISPUTE_HOLDING_PERIOD_SECS: u64 = 86_400;
 /// Most category tags a reporter may self-assign at once.
 const MAX_TAGS: u32 = 5;
 
+/// Automated reporter scoring (issue #324).
+/// Trailing ledger window in which posts count toward posting frequency.
+pub const SCORE_FREQUENCY_WINDOW_LEDGERS: u32 = 17_280;
+/// Number of accepted posts in the window that earns the full frequency part.
+pub const SCORE_FREQUENCY_CAP: u32 = 100;
+/// Maximum automated score, in basis points (100%).
+pub const SCORE_MAX: u32 = 10_000;
+/// Weight of accuracy in the score, in basis points (60%).
+pub const SCORE_ACCURACY_WEIGHT_BPS: u32 = 6_000;
+/// Weight of posting frequency in the score, in basis points (40%).
+pub const SCORE_FREQUENCY_WEIGHT_BPS: u32 = 4_000;
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -65,10 +77,6 @@ enum DataKey {
     /// Unix-timestamp at which the reporter's registration expires.
     Expiry(Address),
     ReporterDisplayName(Address),
-    /// Unix-timestamp at which the reporter's registration expires.
-    Expiry(Address),
-    ReporterDisplayName(Address),
-
     Metadata(Address),
     Stake(Address),
     PendingUpgrade,
@@ -77,6 +85,22 @@ enum DataKey {
     MaxReporters,
     DisputeQuorum,
     Dispute(BytesN<32>),
+    PendingReporter(Address),
+    /// A reporter's self-assigned category tags.
+    Tags(Address),
+    /// Reverse index: reporters currently holding a given category tag.
+    Category(Symbol),
+    /// The coverage-ledger contract trusted to report post/retract outcomes
+    /// for reputation scoring.
+    Ledger,
+    /// A reporter's legacy +1/-1 reputation score.
+    Score(Address),
+    DisplayName(Address),
+    /// Every reporter ever registered and not since revoked, in registration
+    /// order. Append-only, so stored keys keep their discriminants.
+    Reporters,
+    /// Automated posting frequency and accuracy statistics (issue #324).
+    ReporterStats(Address),
 }
 
 #[contracttype]
@@ -94,25 +118,23 @@ pub struct DisputeRecord {
     pub watchers: Vec<Address>,
     pub opened_at: u64,
     pub status: DisputeStatus,
-    PendingReporter(Address),
-    /// A reporter's self-assigned category tags.
-    Tags(Address),
-    /// Reverse index: reporters currently holding a given category tag.
-    Category(Symbol),
-    /// The coverage-ledger contract trusted to report post/retract outcomes
-    /// for reputation scoring. Kept separate from `Admin` since it names a
-    /// contract, not an account, and may be rotated independently.
-    Ledger,
-    /// A reporter's reputation score. Kept in its own key, like `Stake`,
-    /// rather than added to `ReporterInfo`: changing that struct's field
-    /// list would change the encoding of every existing reporter entry.
-    Score(Address),
-    DisplayName(Address),
-    MaxReporters,
-    PendingReporter(Address),
-    /// Every reporter ever registered and not since revoked, in registration
-    /// order. Append-only, so stored keys keep their discriminants.
-    Reporters,
+}
+
+/// Counters behind a reporter's automated score (issue #324).
+///
+/// The score is recalculated on every report outcome reported by the trusted
+/// coverage ledger. `recent_reports` resets at the start of each trailing
+/// `SCORE_FREQUENCY_WINDOW_LEDGERS` window, so posting frequency decays when a
+/// reporter stops posting instead of growing forever.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReporterStats {
+    pub accepted_reports: u32,
+    pub rejected_reports: u32,
+    pub recent_reports: u32,
+    pub window_started_ledger: u32,
+    pub last_report_ledger: u32,
+    pub score: u32,
 }
 
 #[contracterror]
@@ -123,24 +145,20 @@ pub enum RegistryError {
     InvalidName = 2,
     UpgradeNotProposed = 3,
     UpgradeDelayNotElapsed = 4,
-    InsufficientStake = 5,
-    InvalidStakeAmount = 6,
-    ReporterAlreadyRegistered = 7,
-
     InvalidMetadata = 5,
-    InvalidQuorum = 6,
-    DuplicateDispute = 7,
-    DisputeAlreadyRejected = 8,
-    HoldingPeriodElapsed = 9,
-    InvalidConfirmWindow = 6,
-    PendingRegistrationNotFound = 7,
-    RegistrationExpired = 8,
     InvalidStakeAmount = 6,
     InsufficientStake = 7,
     InvalidMaxReporters = 8,
     EmptyBatch = 9,
-    TooManyTags = 8,
-    UntrustedLedger = 9,
+    InvalidQuorum = 10,
+    DuplicateDispute = 11,
+    DisputeAlreadyRejected = 12,
+    HoldingPeriodElapsed = 13,
+    InvalidConfirmWindow = 14,
+    PendingRegistrationNotFound = 15,
+    RegistrationExpired = 16,
+    TooManyTags = 17,
+    UntrustedLedger = 18,
 }
 
 #[contractevent]
@@ -149,19 +167,6 @@ pub struct ReporterExpirySet {
     #[topic]
     pub reporter: Address,
     pub expires_at: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterExpirySet {
-    #[topic]
-    pub reporter: Address,
-    pub expires_at: u64,
-    InvalidConfirmWindow = 6,
-    PendingRegistrationNotFound = 7,
-    RegistrationExpired = 8,
-    TooManyTags = 8,
-    UntrustedLedger = 9,
 }
 
 #[contractevent]
@@ -222,6 +227,10 @@ pub struct StakeRequirementSet {
     #[topic]
     pub stake_asset: Address,
     pub min_stake_stroops: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StakeChanged {
     #[topic]
     pub reporter: Address,
@@ -241,6 +250,10 @@ pub struct AdminTransferred {
 pub struct MaxReportersSet {
     #[topic]
     pub max: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReporterTagsUpdated {
     #[topic]
     pub reporter: Address,
@@ -261,6 +274,22 @@ pub struct ReputationChanged {
     pub reporter: Address,
     pub old_score: i32,
     pub new_score: i32,
+}
+
+/// Published after every automated score recalculation (issue #324).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReporterScoreUpdated {
+    #[topic]
+    pub reporter: Address,
+    /// New automated score, 0..=SCORE_MAX basis points.
+    pub score: u32,
+    /// accepted / total outcomes in basis points.
+    pub accuracy_bps: u32,
+    /// Accepted posts in the current window, normalised to basis points.
+    pub frequency_bps: u32,
+    pub accepted_reports: u32,
+    pub rejected_reports: u32,
 }
 
 #[contractevent]
@@ -291,8 +320,6 @@ pub struct RoleAssigned {
     #[topic]
     pub assignee: Address,
     pub tier: RegistryRole,
-pub struct DisputeQuorumSet {
-    pub quorum: u32,
 }
 
 #[contractevent]
@@ -300,6 +327,16 @@ pub struct DisputeQuorumSet {
 pub struct RoleRevoked {
     #[topic]
     pub assignee: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeQuorumSet {
+    pub quorum: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReportDisputed {
     #[topic]
     pub report_id: BytesN<32>,
@@ -515,6 +552,50 @@ fn read_score(env: &Env, reporter: &Address) -> i32 {
             .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
     }
     score.unwrap_or(0)
+}
+
+/// Load a reporter's automated scoring counters, extending their TTL.
+fn read_stats(env: &Env, reporter: &Address) -> Option<ReporterStats> {
+    let key = DataKey::ReporterStats(reporter.clone());
+    let stats = env.storage().persistent().get::<_, ReporterStats>(&key);
+    if stats.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    stats
+}
+
+/// Store a reporter's automated scoring counters and extend their TTL.
+fn write_stats(env: &Env, reporter: &Address, stats: &ReporterStats) {
+    let key = DataKey::ReporterStats(reporter.clone());
+    env.storage().persistent().set(&key, stats);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+}
+
+/// Compute the automated score (issue #324).
+///
+/// `accuracy_bps = accepted * 10_000 / (accepted + rejected)`, or `SCORE_MAX`
+/// when no outcome has been recorded yet.
+/// `frequency_bps = min(recent, SCORE_FREQUENCY_CAP) * 10_000 / SCORE_FREQUENCY_CAP`.
+/// `score = (accuracy_bps * 6_000 + frequency_bps * 4_000) / 10_000`, so the
+/// result is in `0..=SCORE_MAX` and both inputs are basis points.
+fn compute_score(accepted: u32, rejected: u32, recent: u32) -> (u32, u32, u32) {
+    let total = accepted.saturating_add(rejected);
+    let accuracy_bps = if total == 0 {
+        SCORE_MAX
+    } else {
+        ((accepted as u64 * SCORE_MAX as u64) / total as u64) as u32
+    };
+    let capped_recent = recent.min(SCORE_FREQUENCY_CAP) as u64;
+    let frequency_bps =
+        ((capped_recent * SCORE_MAX as u64) / SCORE_FREQUENCY_CAP as u64) as u32;
+    let weighted = accuracy_bps as u64 * SCORE_ACCURACY_WEIGHT_BPS as u64
+        + frequency_bps as u64 * SCORE_FREQUENCY_WEIGHT_BPS as u64;
+    let score = (weighted / SCORE_MAX as u64) as u32;
+    (score, accuracy_bps, frequency_bps)
 }
 
 fn write_stake(env: &Env, reporter: &Address, old_stake: i128, new_stake: i128) {
@@ -1675,14 +1756,14 @@ impl ReporterRegistry {
         env.storage().instance().get(&DataKey::Ledger)
     }
 
-    /// Adjust a reporter's reputation score: `+1` for an accepted report
-    /// (a successful `post_reserve`), `-1` for a disputed or retracted one
-    /// (`retract_reserve`). Callable only by the trusted coverage-ledger
-    /// contract, which authorises itself as the direct caller — a contract
-    /// has no keypair to sign with, so this is the host's proof that the
-    /// call genuinely came from that contract's own code and not a forged
-    /// argument. `ledger` must match the address configured via
-    /// `set_ledger`.
+    /// Record a report outcome and refresh the reporter's automated score
+    /// (issue #324). Callable only by the trusted coverage-ledger contract
+    /// configured with `set_ledger`; the contract authorises as itself.
+    ///
+    /// `accepted == true` records a successful `post_reserve`;
+    /// `accepted == false` records a retraction. Accuracy is accepted versus
+    /// total outcomes, and posting frequency counts accepted reports in the
+    /// trailing `SCORE_FREQUENCY_WINDOW_LEDGERS` window.
     pub fn record_report_outcome(env: Env, ledger: Address, reporter: Address, accepted: bool) {
         let trusted: Option<Address> = env.storage().instance().get(&DataKey::Ledger);
         if trusted != Some(ledger.clone()) {
@@ -1691,6 +1772,41 @@ impl ReporterRegistry {
         ledger.require_auth();
         require_registered(&env, &reporter);
 
+        let now_ledger = env.ledger().sequence();
+        let mut stats = read_stats(&env, &reporter).unwrap_or(ReporterStats {
+            accepted_reports: 0,
+            rejected_reports: 0,
+            recent_reports: 0,
+            window_started_ledger: now_ledger,
+            last_report_ledger: now_ledger,
+            score: 0,
+        });
+
+        // Start a fresh frequency window once the trailing one has passed.
+        let window_end = stats
+            .window_started_ledger
+            .saturating_add(SCORE_FREQUENCY_WINDOW_LEDGERS);
+        if now_ledger > window_end {
+            stats.window_started_ledger = now_ledger;
+            stats.recent_reports = 0;
+        }
+
+        if accepted {
+            stats.accepted_reports = stats.accepted_reports.saturating_add(1);
+            stats.recent_reports = stats.recent_reports.saturating_add(1);
+        } else {
+            stats.rejected_reports = stats.rejected_reports.saturating_add(1);
+        }
+        stats.last_report_ledger = now_ledger;
+        let (score, accuracy_bps, frequency_bps) = compute_score(
+            stats.accepted_reports,
+            stats.rejected_reports,
+            stats.recent_reports,
+        );
+        stats.score = score;
+        write_stats(&env, &reporter, &stats);
+
+        // Preserve the legacy +1/-1 reputation counter.
         let old_score = read_score(&env, &reporter);
         let new_score = if accepted {
             old_score.saturating_add(1)
@@ -1703,7 +1819,22 @@ impl ReporterRegistry {
             .persistent()
             .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         bump_instance(&env);
-        RoleAssigned { assignee, tier }.publish(&env);
+
+        ReputationChanged {
+            reporter: reporter.clone(),
+            old_score,
+            new_score,
+        }
+        .publish(&env);
+        ReporterScoreUpdated {
+            reporter,
+            score,
+            accuracy_bps,
+            frequency_bps,
+            accepted_reports: stats.accepted_reports,
+            rejected_reports: stats.rejected_reports,
+        }
+        .publish(&env);
     }
 
     /// Remove the explicit access tier of `assignee`. Requires admin auth.
@@ -1785,19 +1916,108 @@ impl ReporterRegistry {
                 .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         }
         record
-        ReputationChanged {
-            reporter,
-            old_score,
-            new_score,
-        }
-        .publish(&env);
-    }
-
-    /// A reporter's reputation score, or `0` when no outcome has ever been
-    /// recorded for them. Stored independently of `ReporterInfo`, so every
-    /// existing reporter entry reads as score `0` with no migration needed.
+    /// A reporter's legacy +1/-1 reputation score, or `0` when no outcome has
+    /// ever been recorded for them.
     pub fn get_reporter_score(env: Env, reporter: Address) -> i32 {
         read_score(&env, &reporter)
+    }
+
+    /// A reporter's automated score in basis points (`0..=10_000`) based on
+    /// posting frequency and accuracy (issue #324). Returns `0` for an
+    /// address that has never had an outcome recorded.
+    pub fn reporter_score(env: Env, reporter: Address) -> u32 {
+        read_stats(&env, &reporter).map(|s| s.score).unwrap_or(0)
+    }
+
+    /// A reporter's scoring counters, or `None` when no outcome exists yet.
+    pub fn get_reporter_stats(env: Env, reporter: Address) -> Option<ReporterStats> {
+        read_stats(&env, &reporter)
+    }
+
+    /// Approve several pending reporter registrations in one transaction
+    /// (issue #312). Admin-gated and all-or-nothing: every address must have a
+    /// pending registration that has not expired before any is activated.
+    /// Duplicate addresses in `reporters` are approved once. Returns the number
+    /// of reporters activated.
+    ///
+    /// # Errors
+    /// * [`RegistryError::EmptyBatch`] when `reporters` is empty.
+    /// * [`RegistryError::PendingRegistrationNotFound`] when any address has
+    ///   no pending registration.
+    /// * [`RegistryError::RegistrationExpired`] when any pending registration
+    ///   is past `expires_at_ledger`.
+    pub fn batch_approve_reporters(env: Env, reporters: Vec<Address>) -> u32 {
+        admin(&env).require_auth();
+        if reporters.is_empty() {
+            panic_with_error!(&env, RegistryError::EmptyBatch);
+        }
+
+        let sequence = env.ledger().sequence();
+        // Validate the whole batch before changing any storage.
+        for reporter in reporters.iter() {
+            let pending_key = DataKey::PendingReporter(reporter.clone());
+            let pending = env
+                .storage()
+                .persistent()
+                .get::<_, PendingReporter>(&pending_key)
+                .unwrap_or_else(|| {
+                    panic_with_error!(&env, RegistryError::PendingRegistrationNotFound)
+                });
+            if sequence > pending.expires_at_ledger {
+                panic_with_error!(&env, RegistryError::RegistrationExpired);
+            }
+        }
+
+        let mut approved = 0u32;
+        let mut seen: Vec<Address> = Vec::new(&env);
+        for reporter in reporters.iter() {
+            if seen.contains(&reporter) {
+                continue;
+            }
+            seen.push_back(reporter.clone());
+
+            let pending_key = DataKey::PendingReporter(reporter.clone());
+            let pending = env
+                .storage()
+                .persistent()
+                .get::<_, PendingReporter>(&pending_key)
+                .unwrap_or_else(|| {
+                    panic_with_error!(&env, RegistryError::PendingRegistrationNotFound)
+                });
+            env.storage().persistent().remove(&pending_key);
+
+            let key = DataKey::Reporter(reporter.clone());
+            let added_at = env
+                .storage()
+                .persistent()
+                .get::<_, ReporterInfo>(&key)
+                .map(|existing| existing.added_at)
+                .unwrap_or_else(|| env.ledger().timestamp());
+            let info = ReporterInfo {
+                role: pending.role,
+                name: pending.name.clone(),
+                added_at,
+            };
+            env.storage().persistent().set(&key, &info);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+
+            let mut index = reporters(&env);
+            if !index.contains(&reporter) {
+                index.push_back(reporter.clone());
+                write_reporters(&env, &index);
+            }
+            ReporterRegistrationConfirmed {
+                reporter,
+                role: pending.role,
+                name: pending.name,
+            }
+            .publish(&env);
+            approved = approved.saturating_add(1);
+        }
+        bump_instance(&env);
+        approved
     }
 }
 
